@@ -108,34 +108,20 @@ def _compute_k2_sil(X: np.ndarray, seed: int) -> float:
     return _safe_silhouette(X, labels)
 
 
-def _layer_embeddings(model, tokenizer, sentence: str, word: str, device) -> Optional[List[np.ndarray]]:
+def _layer_embeddings(model, tokenizer, sentence: str, word: str, char_start: int, device) -> Optional[List[np.ndarray]]:
     """Forward pass with output_hidden_states; returns one vector per layer.
 
-    Each vector is the mean of last_hidden_state values at the target word's
-    token positions, for each layer (index 0 = embeddings; 1..L = transformer
+    Each vector is the mean over the target word's subword tokens (located by
+    character offset) for each layer (index 0 = embeddings; 1..L = transformer
     layers).
     """
-    tokens = tokenizer(sentence, return_tensors="pt")
-    input_ids = tokens["input_ids"][0]
-    encoding_tokens = tokenizer.convert_ids_to_tokens(input_ids)
-
-    located = common._hf_locate_target_in_encoding(tokenizer, encoding_tokens, word)
-    if located is None:
+    enc, idx = common.hf_encode_and_locate(tokenizer, sentence, word, char_start)
+    if not idx:
         return None
-    word_start, word_tokens = located
-
-    tokens = {k: v.to(device) for k, v in tokens.items()}
+    enc = {k: v.to(device) for k, v in enc.items()}
     with torch.no_grad():
-        outputs = model(**tokens, output_hidden_states=True)
-    hidden_states = outputs.hidden_states  # tuple of (L+1) tensors
-
-    out: List[np.ndarray] = []
-    for layer_t in hidden_states:
-        # layer_t shape: (1, seq, hidden)
-        word_slice = layer_t[0, word_start : word_start + len(word_tokens)]
-        vec = word_slice.mean(dim=0).float().cpu().numpy()
-        out.append(vec)
-    return out
+        outputs = model(**enc, output_hidden_states=True)
+    return [layer_t[0, idx].mean(dim=0).float().cpu().numpy() for layer_t in outputs.hidden_states]
 
 
 def parse_args() -> argparse.Namespace:
@@ -212,9 +198,9 @@ def main() -> None:
         record_forms: List[str] = []
 
         for rec in sys_records:
-            word = rec["target_word"]
-            orig = _layer_embeddings(model, tokenizer, rec["orig_sentence"], word, device)
-            art = _layer_embeddings(model, tokenizer, rec["artificial_sentence"], word, device)
+            start = rec["target_start"]
+            orig = _layer_embeddings(model, tokenizer, rec["orig_sentence"], rec["original_form"], start, device)
+            art = _layer_embeddings(model, tokenizer, rec["artificial_sentence"], rec["partner_form"], start, device)
             per_rec_orig.append(orig)
             per_rec_art.append(art)
             record_meaning_key.append(_meaning_match_key(rec.get("meaning")))

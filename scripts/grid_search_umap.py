@@ -22,7 +22,6 @@ Outputs (per model):
 This script uses existing JSONL caches produced by:
 - run_bert_base_uncased_legacy.py
 - run_modernbert.py
-- run_transfoxl.py
 
 It does not load transformer models.
 """
@@ -55,7 +54,6 @@ class ModelSpec:
 MODELS: List[ModelSpec] = [
     ModelSpec(model_name="bert-base-uncased", stub="bert_base_uncased"),
     ModelSpec(model_name="answerdotai/ModernBERT-base", stub=common.model_slug("answerdotai/ModernBERT-base")),
-    ModelSpec(model_name="transfo-xl-wt103", stub=common.model_slug("transfo-xl-wt103")),
 ]
 
 
@@ -240,7 +238,7 @@ def main() -> None:
         "--models",
         type=str,
         default="",
-        help="Optional comma-separated list of model stubs to run (e.g. 'bert_base_uncased,transfo-xl-wt103').",
+        help="Optional comma-separated list of model stubs to run (e.g. 'bert_base_uncased,answerdotai_ModernBERT-base').",
     )
     args = parser.parse_args()
 

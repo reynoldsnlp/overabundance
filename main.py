@@ -1,18 +1,17 @@
 """Entry point placeholder.
 
-This project now uses *two* runner scripts because the required transformers
-versions are incompatible:
+Main analysis (classifier probes; see METHODS_REVIEW.md):
 
-- answerdotai/ModernBERT-base requires transformers>=4.48
-- transfo-xl-wt103 requires transformers<=4.12.1
+- `uv run run_probes.py --model bert-base-uncased` (also ModernBERT, GlossBERT,
+  and `random:bert-base-uncased` as an untrained baseline)
+- `uv run summarize_probes.py`
 
-Run one of:
+Embedding caches and visualizations (older clustering pipeline):
 
-- `uv run run_modernbert.py`
-- `uv run run_transfoxl.py`
+- `uv run run_bert_base_uncased_legacy.py`, `run_modernbert.py`,
+  `run_glossbert.py`, `run_qwen.py`
 
-Both scripts share the experiment logic in `overabundance_common.py` and each
-declares its own dependencies via inline script metadata (PEP 723).
+All scripts share the logic in `overabundance_common.py`.
 """
 
 

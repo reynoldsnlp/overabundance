@@ -22,7 +22,6 @@ MODELS = [
     ("bert_base_uncased", "BERT-base"),
     ("kanishka_GlossBERT", "GlossBERT"),
     ("answerdotai_ModernBERT-base", "ModernBERT-base"),
-    ("transfo-xl-wt103", "Transformer-XL"),
 ]
 LABELS = [
     ("raw", "by meaning (all senses)", "#1f77b4"),

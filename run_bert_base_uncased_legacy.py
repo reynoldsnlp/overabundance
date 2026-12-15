@@ -29,7 +29,6 @@ import overabundance_common as common
 
 def main() -> None:
     args = common.parse_runner_args()
-    head_indices = common.parse_head_indices(args.head_indices)
 
     common.setup_environment()
 
@@ -62,7 +61,6 @@ def main() -> None:
                 slug=slug,
                 docs_dir="docs",
                 requested_embedding_source=args.embedding_source,
-                head_indices=head_indices,
             )
             common.write_tokens_per_word_summary(embed_records, model_slug=slug, docs_dir="docs")
             common.update_docs_indexes("docs")
@@ -76,27 +74,8 @@ def main() -> None:
     model = AutoModel.from_pretrained(model_name)
     model.eval()
 
-    contextual_cache = {}
-
-    def get_contextual(sentence: str, word: str):
-        key = (sentence, word)
-        if key not in contextual_cache:
-            contextual_cache[key] = common.hf_get_embedding_with_heads(tokenizer, model, sentence, word)
-        return contextual_cache[key]
-
-    def get_embedding(sentence: str, word: str):
-        out = get_contextual(sentence, word)
-        if out is None:
-            return None
-        emb, _ = out
-        return emb
-
-    def get_head_embeddings(sentence: str, word: str):
-        out = get_contextual(sentence, word)
-        if out is None:
-            return None
-        _, heads = out
-        return heads
+    def get_embedding(sentence: str, word: str, char_start: int):
+        return common.hf_get_embedding(tokenizer, model, sentence, word, char_start)
 
     embed_records = common.compute_delta_records(
         records,
@@ -104,8 +83,7 @@ def main() -> None:
         cache_path=cache_path,
         use_cache=use_cache,
         desc=f"Extracting embeddings ({model_name})",
-        get_tokenization=lambda s, w: common.hf_target_tokens(tokenizer, s, w),
-        get_head_embeddings=get_head_embeddings,
+        get_tokenization=lambda s, w, c: common.hf_target_tokens(tokenizer, s, w, c),
     )
 
     if not embed_records:
@@ -120,7 +98,6 @@ def main() -> None:
         slug=slug,
         docs_dir="docs",
         requested_embedding_source=args.embedding_source,
-        head_indices=head_indices,
     )
     common.write_tokens_per_word_summary(embed_records, model_slug=slug, docs_dir="docs")
     common.update_docs_indexes("docs")

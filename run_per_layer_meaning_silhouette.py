@@ -19,8 +19,7 @@ tagged meaning** (the semantic-label partition) and reports the silhouette of
 that partition -- the same metric behind ``clustering_metrics_summary_*``, just
 computed one layer at a time instead of over the all-layers concatenation.
 
-Unlike ``run_per_head_meaning_silhouette.py`` (which slices the cached
-final-layer embedding into attention heads), this script RE-RUNS the model with
+This script RE-RUNS the model with
 ``output_hidden_states=True`` to obtain true per-layer representations -- the
 per-layer embeddings are not stored in the cache. Token metadata (lemma, mps,
 meaning_index, forms) is read from the cache so that the by-meaning labeling and
@@ -210,19 +209,10 @@ def main() -> None:
     if not os.path.exists(cache_path):
         raise FileNotFoundError(f"Cache not found: {cache_path}")
 
-    # Transformer-XL is deprecated in transformers: its tokenizer is gated behind
-    # TRUST_REMOTE_CODE and its forward pass needs a type_as monkeypatch (mirrors
-    # run_transfoxl.py).
-    is_transfoxl = "transfo-xl" in args.model_name.lower()
-    if is_transfoxl:
-        os.environ.setdefault("TRUST_REMOTE_CODE", "True")
-        common.patch_transfoxl_torch_type_as(torch)
-
     device = _resolve_device(args.device)
     dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}[args.dtype]
     print(f"Loading model {args.model_name} (device={device}, dtype={args.dtype})")
-    tok_kwargs = {} if is_transfoxl else {"trust_remote_code": True}
-    tokenizer = AutoTokenizer.from_pretrained(args.model_name, **tok_kwargs)
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name, trust_remote_code=True)
     model = AutoModel.from_pretrained(
         args.model_name,
         torch_dtype=dtype,
@@ -236,6 +226,11 @@ def main() -> None:
     print(f"Reading token metadata from {cache_path}")
     cache = common.load_cache(cache_path)
     records = list(cache.values())
+    # Older caches lack target_start; take it from the current TSV records.
+    starts = {r["cache_key"]: r["target_start"] for r in common.load_records()}
+    for r in records:
+        r["target_start"] = starts.get(r.get("cache_key"))
+    records = [r for r in records if r["target_start"] is not None]
     if args.max_records:
         records = records[: args.max_records]
 
@@ -260,7 +255,7 @@ def main() -> None:
     for pos in tqdm(needed_positions, desc=f"forward ({slug})", unit="tok"):
         rec = records[pos]
         orig_word = scm._normalize_text(rec.get("original_form")) or rec.get("target_word")
-        orig = _layer_embeddings(model, tokenizer, rec.get("orig_sentence"), orig_word, device)
+        orig = _layer_embeddings(model, tokenizer, rec.get("orig_sentence"), orig_word, rec["target_start"], device)
         if orig is None:
             n_skipped += 1
             continue
@@ -269,7 +264,7 @@ def main() -> None:
             n_layers = per_rec_orig[pos].shape[0]
         if need_art:
             art_word = scm._normalize_text(rec.get("partner_form")) or rec.get("target_word")
-            art = _layer_embeddings(model, tokenizer, rec.get("artificial_sentence"), art_word, device)
+            art = _layer_embeddings(model, tokenizer, rec.get("artificial_sentence"), art_word, rec["target_start"], device)
             if art is not None and np.stack(art).shape[0] == n_layers:
                 per_rec_art[pos] = np.stack(art)
 

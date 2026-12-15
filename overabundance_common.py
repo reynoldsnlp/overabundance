@@ -1,7 +1,8 @@
 """Shared utilities for the overabundance embedding-delta experiment.
 
 This file deliberately avoids importing model-specific libraries (transformers).
-The model runner scripts supply a `get_embedding(sentence, word) -> np.ndarray | None`.
+The model runner scripts supply a
+`get_embedding(sentence, word, char_start) -> np.ndarray | None`.
 """
 
 from __future__ import annotations
@@ -37,32 +38,11 @@ def parse_runner_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--embedding-source",
-        choices=["delta", "delta_from_raw", "head", "head_delta", "head_delta_from_raw", "orig", "art", "orig_head", "art_head"],
+        choices=["delta", "orig", "art"],
         default="delta",
-        help="Embedding source for downstream visualization and analysis (delta, raw contextual, or head-based).",
-    )
-    parser.add_argument(
-        "--head-indices",
-        type=str,
-        default="",
-        help="Comma-separated head indices for --embedding-source=head (default: all heads).",
+        help="Embedding source for downstream visualization (delta = orig - art).",
     )
     return parser.parse_args()
-
-
-def parse_head_indices(raw: str) -> Optional[List[int]]:
-    if raw is None:
-        return None
-    s = raw.strip()
-    if not s:
-        return None
-    out: List[int] = []
-    for piece in s.split(","):
-        piece = piece.strip()
-        if not piece:
-            continue
-        out.append(int(piece))
-    return out or None
 
 
 def _version_of(module) -> str:
@@ -122,267 +102,84 @@ def setup_cache(*, model_name: str, cache_slug: str) -> tuple[str, bool]:
     return cache_path, use_cache
 
 
-def find_sublist(haystack: List[str], needle: List[str]) -> Optional[int]:
-    if not needle:
-        return None
-    for i in range(len(haystack) - len(needle) + 1):
-        if haystack[i : i + len(needle)] == needle:
-            return i
-    return None
+def hf_encode_and_locate(tokenizer, sentence: str, word: str, char_start: int):
+    """Tokenize `sentence` and find the tokens covering the target word.
 
-
-def _hf_locate_target_in_encoding(tokenizer, encoding_tokens: List[str], word: str) -> Optional[tuple[int, List[str]]]:
-    # Some tokenizers treat different whitespace characters differently (notably
-    # TransfoXL with NBSP in this dataset). Try a few common “word-start”
-    # variants so we can robustly locate the target span.
-    prefixes = ["", " ", "\u00a0", "\n", "\t"]
-
-    candidate_token_seqs: List[List[str]] = []
-    for prefix in prefixes:
-        try:
-            toks = tokenizer.tokenize(prefix + word)
-        except Exception:
-            continue
-        if toks:
-            candidate_token_seqs.append(toks)
-
-    seen: set[tuple[str, ...]] = set()
-    for word_tokens in candidate_token_seqs:
-        key = tuple(word_tokens)
-        if key in seen:
-            continue
-        seen.add(key)
-
-        word_start = find_sublist(encoding_tokens, word_tokens)
-        if word_start is not None:
-            return word_start, encoding_tokens[word_start : word_start + len(word_tokens)]
-    return None
-
-
-def _hf_locate_target(tokenizer, sentence: str, word: str) -> Optional[tuple[int, List[str]]]:
-    """Locate `word` token sequence inside tokenized `sentence`.
-
-    Returns (start_index, tokens_slice) where tokens_slice are the *sentence*
-    tokens corresponding to the target word.
+    The target is identified by its character offset (`char_start`), not by
+    searching for the word's tokens, because the same form can occur more than
+    once in a KWIC line. Returns (encoding, token_indices); token_indices is
+    empty if no token overlaps the target span.
     """
 
-    tokens = tokenizer(sentence, return_tensors="pt")
-    input_ids = tokens["input_ids"][0]
-    encoding_tokens: List[str] = tokenizer.convert_ids_to_tokens(input_ids)
+    enc = tokenizer(sentence, return_tensors="pt", return_offsets_mapping=True)
+    offsets = enc.pop("offset_mapping")[0].tolist()
+    char_end = char_start + len(word)
+    idx = [i for i, (a, b) in enumerate(offsets) if b > a and a < char_end and b > char_start]
+    return enc, idx
 
-    return _hf_locate_target_in_encoding(tokenizer, encoding_tokens, word)
 
-
-def hf_get_embedding(tokenizer, model, sentence: str, word: str):
-    """Extract a contextual embedding for `word` within `sentence`.
-
-    Works for typical HF encoder/decoder models that return `last_hidden_state`.
-    Returns a NumPy vector or None if the target word tokens can’t be located.
-    """
+def hf_get_embedding(tokenizer, model, sentence: str, word: str, char_start: int):
+    """Mean of the final hidden state over the target word's subword tokens."""
 
     import torch
 
-    tokens = tokenizer(sentence, return_tensors="pt")
-    input_ids = tokens["input_ids"][0]
-    encoding_tokens: List[str] = tokenizer.convert_ids_to_tokens(input_ids)
-
-    located = _hf_locate_target_in_encoding(tokenizer, encoding_tokens, word)
-    if located is None:
+    enc, idx = hf_encode_and_locate(tokenizer, sentence, word, char_start)
+    if not idx:
         return None
-    word_start, word_tokens = located
-
     device = next(model.parameters()).device
-    tokens = {k: v.to(device) for k, v in tokens.items()}
-
+    enc = {k: v.to(device) for k, v in enc.items()}
     with torch.no_grad():
-        outputs = model(**tokens)
+        outputs = model(**enc)
         hidden = getattr(outputs, "last_hidden_state", None)
         if hidden is None:
             hidden = outputs[0]
-        hidden_states = hidden[0]
-
-    word_embeds = hidden_states[word_start : word_start + len(word_tokens)].mean(dim=0)
-    return word_embeds.float().cpu().numpy()
+    return hidden[0, idx].mean(dim=0).float().cpu().numpy()
 
 
-def hf_get_embedding_with_heads(tokenizer, model, sentence: str, word: str):
-    """Extract both full contextual embedding and per-head slices.
+def hf_target_tokens(tokenizer, sentence: str, word: str, char_start: int) -> Optional[List[str]]:
+    enc, idx = hf_encode_and_locate(tokenizer, sentence, word, char_start)
+    if not idx:
+        return None
+    tokens = tokenizer.convert_ids_to_tokens(enc["input_ids"][0])
+    return [tokens[i] for i in idx]
 
-    Returns (embedding, heads) where embedding is a NumPy vector and heads is a
-    list of NumPy vectors (or None if head slicing is unavailable).
+
+def _record_vector(rec: Dict[str, Any], which: str):
+    """Return the stored `orig` or `art` vector for a cache record.
+
+    Older caches stored each vector as a list of equal-size chunks (misleadingly
+    called "heads"); their concatenation is the full hidden-state vector.
     """
 
-    import torch
-
-    tokens = tokenizer(sentence, return_tensors="pt")
-    input_ids = tokens["input_ids"][0]
-    encoding_tokens: List[str] = tokenizer.convert_ids_to_tokens(input_ids)
-
-    located = _hf_locate_target_in_encoding(tokenizer, encoding_tokens, word)
-    if located is None:
-        return None
-    word_start, word_tokens = located
-
-    device = next(model.parameters()).device
-    tokens = {k: v.to(device) for k, v in tokens.items()}
-
-    with torch.no_grad():
-        outputs = model(**tokens)
-        hidden = getattr(outputs, "last_hidden_state", None)
-        if hidden is None:
-            hidden = outputs[0]
-        hidden_states = hidden[0]
-
-    word_embeds = hidden_states[word_start : word_start + len(word_tokens)].mean(dim=0)
-    embedding = word_embeds.float().cpu().numpy()
-
-    n_heads = getattr(getattr(model, "config", None), "num_attention_heads", None)
-    if not isinstance(n_heads, int) or n_heads <= 0:
-        return embedding, None
-
-    hidden_dim = int(word_embeds.shape[0])
-    if hidden_dim % n_heads != 0:
-        return embedding, None
-
-    head_dim = hidden_dim // n_heads
-    heads = word_embeds.reshape(n_heads, head_dim)
-    return embedding, [heads[i].float().cpu().numpy() for i in range(n_heads)]
-
-
-def hf_get_embedding_heads(tokenizer, model, sentence: str, word: str) -> Optional[List[object]]:
-    """Extract per-head target embeddings by slicing hidden dimensions.
-
-    This uses equal-size hidden-dimension slices based on num_attention_heads.
-    """
-
-    out = hf_get_embedding_with_heads(tokenizer, model, sentence, word)
-    if out is None:
-        return None
-    _, heads = out
-    return heads
-
-
-def _as_np_vector(x):
     import numpy as np
 
-    if not isinstance(x, list):
-        return None
-    return np.asarray(x, dtype=float)
+    vec = rec.get(f"{which}_embedding")
+    if isinstance(vec, list) and vec:
+        return np.asarray(vec, dtype=float)
+    chunks = rec.get(f"{which}_head_embeddings")
+    if isinstance(chunks, list) and chunks and all(isinstance(c, list) for c in chunks):
+        return np.concatenate([np.asarray(c, dtype=float) for c in chunks])
+    return None
 
 
-def _as_np_heads(x):
-    import numpy as np
+def select_record_embedding(rec: Dict[str, Any], *, embedding_source: str = "delta"):
+    """Return the `orig`, `art`, or `delta` (= orig - art) vector for a record."""
 
-    if not isinstance(x, list) or not x:
-        return None
-    heads = []
-    for h in x:
-        if not isinstance(h, list):
-            return None
-        heads.append(np.asarray(h, dtype=float))
-    return heads
-
-
-def select_record_embedding(
-    rec: Dict[str, Any],
-    *,
-    embedding_source: str = "delta",
-    head_indices: Optional[List[int]] = None,
-):
-    import numpy as np
-
-    orig_heads = _as_np_heads(rec.get("orig_head_embeddings"))
-    art_heads = _as_np_heads(rec.get("art_head_embeddings"))
-
-    def _concat_heads(heads):
-        if heads is None or not heads:
-            return None
-        return np.concatenate(heads, axis=0)
-
-    def _valid_indices(n: int) -> List[int]:
-        return list(range(n)) if head_indices is None else [i for i in head_indices if 0 <= i < n]
-
-    if embedding_source == "orig":
-        return _concat_heads(orig_heads)
-    if embedding_source == "art":
-        return _concat_heads(art_heads)
-
-    if embedding_source in {"delta", "delta_from_raw"}:
-        orig = _concat_heads(orig_heads)
-        art = _concat_heads(art_heads)
+    if embedding_source in {"orig", "art"}:
+        return _record_vector(rec, embedding_source)
+    if embedding_source == "delta":
+        orig = _record_vector(rec, "orig")
+        art = _record_vector(rec, "art")
         if orig is None or art is None:
             return None
         return orig - art
-
-    if embedding_source in {"orig_head", "art_head"}:
-        src_heads = orig_heads if embedding_source == "orig_head" else art_heads
-        if src_heads is None:
-            return None
-        idxs = _valid_indices(len(src_heads))
-        if not idxs:
-            return None
-        return np.mean([src_heads[i] for i in idxs], axis=0)
-
-    if embedding_source in {"head", "head_delta", "head_delta_from_raw"}:
-        if orig_heads is None or art_heads is None or len(orig_heads) != len(art_heads):
-            return None
-        idxs = _valid_indices(len(orig_heads))
-        if not idxs:
-            return None
-        deltas = [orig_heads[i] - art_heads[i] for i in idxs]
-        return np.mean(deltas, axis=0)
-
     return None
 
 
 def cache_has_contextual_fields(cached: Dict[str, Any]) -> bool:
-    """Whether cache entry contains raw per-head contextual embeddings."""
+    """Whether a cache entry contains both orig and art contextual embeddings."""
 
-    def _is_heads(x):
-        return isinstance(x, list) and len(x) > 0 and all(isinstance(h, list) and len(h) > 0 for h in x)
-
-    return _is_heads(cached.get("orig_head_embeddings")) and _is_heads(cached.get("art_head_embeddings"))
-
-
-def hf_target_tokens(tokenizer, sentence: str, word: str) -> Optional[List[str]]:
-    located = _hf_locate_target(tokenizer, sentence, word)
-    if located is None:
-        return None
-    _, tokens_slice = located
-    return tokens_slice
-
-
-def hf_count_target_tokens(tokenizer, sentence: str, word: str) -> Optional[int]:
-    """Count how many model tokens correspond to `word` in `sentence`.
-
-    Returns None if the word token sequence can’t be located.
-    """
-
-    tokens_slice = hf_target_tokens(tokenizer, sentence, word)
-    if tokens_slice is None:
-        return None
-    return len(tokens_slice)
-
-
-def patch_transfoxl_torch_type_as(torch) -> None:
-    """Work around a bug in some transformers builds for deprecated TransfoXL.
-
-    The model calls `tensor.type_as(dtype=...)`, but `torch.Tensor.type_as` expects
-    a positional tensor `other`.
-    """
-
-    if getattr(torch, "_overabundance_type_as_patched", False):
-        return
-
-    _orig_type_as = torch.Tensor.type_as
-
-    def _patched_type_as(self, other=None, *, dtype=None):
-        if other is None and dtype is not None:
-            return self.to(dtype=dtype)
-        return _orig_type_as(self, other)
-
-    torch.Tensor.type_as = _patched_type_as
-    torch._overabundance_type_as_patched = True
+    return _record_vector(cached, "orig") is not None and _record_vector(cached, "art") is not None
 
 
 def load_flexemes_tsv(path: str = "flexemes.tsv"):
@@ -427,6 +224,9 @@ def build_records(df) -> List[Dict[str, Any]]:
         partner_form = partner_forms[0]
 
         orig_sentence = re.sub(r"<b>(.*?)</b>", r"\1", text)
+        # Character offset of the target (identical in orig and artificial
+        # sentences, since only the target itself differs).
+        target_start = len(re.sub(r"<b>|</b>", "", text[: text.index("<b>")]))
         artificial_sentence = re.sub(r"<b>(.*?)</b>", partner_form, text)
         artificial_sentence = re.sub(r"<b>|</b>", "", artificial_sentence)
 
@@ -447,6 +247,7 @@ def build_records(df) -> List[Dict[str, Any]]:
                 "artificial_sentence": artificial_sentence,
                 "pair_label": f"{original_form}->{partner_form} ({mps})",
                 "target_word": original_form,
+                "target_start": target_start,
             }
         )
 
@@ -513,132 +314,55 @@ def merge_cached_records(
 
 def compute_delta_records(
     records: List[Dict[str, Any]],
-    get_embedding: Callable[[str, str], "Optional[object]"],
+    get_embedding: Callable[[str, str, int], "Optional[object]"],
     *,
     cache_path: str,
     use_cache: bool,
     desc: str,
-    get_token_count: Optional[Callable[[str, str], Optional[int]]] = None,
-    get_tokenization: Optional[Callable[[str, str], Optional[List[str]]]] = None,
-    get_head_embeddings: Optional[Callable[[str, str], Optional[List[object]]]] = None,
+    get_tokenization: Optional[Callable[[str, str, int], Optional[List[str]]]] = None,
     on_skip: Optional[Callable[[Dict[str, Any], str], None]] = None,
 ) -> List[Dict[str, Any]]:
+    """Embed the orig and artificial target of every record, using a JSONL cache.
+
+    Cache entries store `orig_embedding` and `art_embedding` (full vectors).
+    Older cache entries (chunked "head" vectors) are still readable.
+    """
+
     import json
 
     from tqdm import tqdm
 
     cache: Dict[Any, Dict[str, Any]] = load_cache(cache_path) if use_cache else {}
-    cache_out = None
-    cache_dirty = False
 
     out: List[Dict[str, Any]] = []
-    for rec in tqdm(records, desc=desc):
-        cache_key = rec.get("cache_key", rec.get("ID"))
-        if use_cache and cache_key in cache:
-            cached = cache[cache_key]
-            before_cached = dict(cached)
-            # Ensure cached records include the current record metadata.
-            # This makes plots robust even if the cache schema changes.
-            for k, v in rec.items():
-                if cached.get(k) is None:
-                    cached[k] = v
+    with open(cache_path, "a", encoding="utf-8") as cache_out:
+        for rec in tqdm(records, desc=desc):
+            cache_key = rec.get("cache_key", rec.get("ID"))
+            cached = cache.get(cache_key)
+            if cached is not None and cache_has_contextual_fields(cached):
+                for k, v in rec.items():
+                    if cached.get(k) is None:
+                        cached[k] = v
+                out.append(cached)
+                continue
+
+            start = rec["target_start"]
+            orig = get_embedding(rec["orig_sentence"], rec["original_form"], start)
+            art = get_embedding(rec["artificial_sentence"], rec["partner_form"], start)
+            if orig is None or art is None:
+                if on_skip is not None:
+                    on_skip(rec, "target_not_located")
+                continue
+
+            out_rec = {**rec, "orig_embedding": orig.tolist(), "art_embedding": art.tolist()}
             if get_tokenization is not None:
-                if cached.get("orig_tokens") is None:
-                    cached["orig_tokens"] = get_tokenization(rec["orig_sentence"], rec["original_form"])
-                if cached.get("art_tokens") is None:
-                    cached["art_tokens"] = get_tokenization(rec["artificial_sentence"], rec["partner_form"])
-                if cached.get("orig_token_count") is None and cached.get("orig_tokens") is not None:
-                    cached["orig_token_count"] = len(cached["orig_tokens"])
-                if cached.get("art_token_count") is None and cached.get("art_tokens") is not None:
-                    cached["art_token_count"] = len(cached["art_tokens"])
+                out_rec["orig_tokens"] = get_tokenization(rec["orig_sentence"], rec["original_form"], start)
+                out_rec["art_tokens"] = get_tokenization(rec["artificial_sentence"], rec["partner_form"], start)
+                out_rec["orig_token_count"] = len(out_rec["orig_tokens"] or [])
+                out_rec["art_token_count"] = len(out_rec["art_tokens"] or [])
 
-            if get_tokenization is None and get_token_count is not None:
-                if cached.get("orig_token_count") is None:
-                    cached["orig_token_count"] = get_token_count(rec["orig_sentence"], rec["original_form"])
-                if cached.get("art_token_count") is None:
-                    cached["art_token_count"] = get_token_count(rec["artificial_sentence"], rec["partner_form"])
-
-            need_heads = (
-                get_head_embeddings is not None
-                and (
-                    cached.get("orig_head_embeddings") is None
-                    or cached.get("art_head_embeddings") is None
-                )
-            )
-            if need_heads:
-                try:
-                    orig_heads = get_head_embeddings(rec["orig_sentence"], rec["original_form"])
-                    art_heads = get_head_embeddings(rec["artificial_sentence"], rec["partner_form"])
-                except Exception:
-                    orig_heads = None
-                    art_heads = None
-                if isinstance(orig_heads, list) and isinstance(art_heads, list) and len(orig_heads) == len(art_heads):
-                    cached["orig_head_embeddings"] = [h.tolist() for h in orig_heads]
-                    cached["art_head_embeddings"] = [h.tolist() for h in art_heads]
-
-            # Compact legacy cache entries to the head-only schema.
-            for obsolete_key in ["orig_embedding", "art_embedding", "delta", "head_deltas"]:
-                if obsolete_key in cached:
-                    cached.pop(obsolete_key, None)
-
-            if cached != before_cached:
-                cache_dirty = True
-
-            out.append(cached)
-            continue
-
-        out_rec = {**rec}
-        if get_tokenization is not None:
-            out_rec["orig_tokens"] = get_tokenization(rec["orig_sentence"], rec["original_form"])
-            out_rec["art_tokens"] = get_tokenization(rec["artificial_sentence"], rec["partner_form"])
-            out_rec["orig_token_count"] = None if out_rec["orig_tokens"] is None else len(out_rec["orig_tokens"])
-            out_rec["art_token_count"] = None if out_rec["art_tokens"] is None else len(out_rec["art_tokens"])
-
-        if get_tokenization is None and get_token_count is not None:
-            out_rec["orig_token_count"] = get_token_count(rec["orig_sentence"], rec["original_form"])
-            out_rec["art_token_count"] = get_token_count(rec["artificial_sentence"], rec["partner_form"])
-
-        if get_head_embeddings is None:
-            if on_skip is not None:
-                on_skip(rec, "head_embeddings_unavailable")
-            continue
-
-        try:
-            orig_heads = get_head_embeddings(rec["orig_sentence"], rec["original_form"])
-            art_heads = get_head_embeddings(rec["artificial_sentence"], rec["partner_form"])
-        except Exception as e:
-            if on_skip is not None:
-                on_skip(rec, f"head_exception:{type(e).__name__}:{e}")
-            continue
-
-        if not isinstance(orig_heads, list) or not isinstance(art_heads, list):
-            if on_skip is not None:
-                on_skip(rec, "head_none")
-            continue
-
-        if len(orig_heads) != len(art_heads):
-            if on_skip is not None:
-                on_skip(rec, "head_length_mismatch")
-            continue
-
-        out_rec["orig_head_embeddings"] = [h.tolist() for h in orig_heads]
-        out_rec["art_head_embeddings"] = [h.tolist() for h in art_heads]
-
-        out.append(out_rec)
-
-        if cache_out is None:
-            cache_out = open(cache_path, "a", encoding="utf-8")
-        cache_out.write(json.dumps(out_rec) + "\n")
-
-    if cache_out:
-        cache_out.close()
-
-    if use_cache and cache_dirty:
-        import json
-
-        with open(cache_path, "w", encoding="utf-8") as f:
-            for item in cache.values():
-                f.write(json.dumps(item) + "\n")
+            out.append(out_rec)
+            cache_out.write(json.dumps(out_rec) + "\n")
 
     return out
 
@@ -883,7 +607,6 @@ def write_visualizations(
     reducers_to_run: Optional[List[str]] = None,
     color_by: Optional[str] = None,
     embedding_source: str = "delta",
-    head_indices: Optional[List[int]] = None,
 ) -> List[str]:
     import numpy as np
     import pandas as pd
@@ -897,19 +620,10 @@ def write_visualizations(
 
     os.makedirs(docs_dir, exist_ok=True)
 
-    def _embedding_file_tag(source: str, heads: Optional[List[int]]) -> str:
-        """Return a stable filename-safe embedding-source tag."""
-
-        if source in {"delta", "orig", "art"}:
-            return source
-        if heads:
-            return f"{source}_{'-'.join(str(i) for i in heads)}"
-        return source
-
     filtered_records: List[Dict[str, Any]] = []
     vectors = []
     for rec in embed_records:
-        vec = select_record_embedding(rec, embedding_source=embedding_source, head_indices=head_indices)
+        vec = select_record_embedding(rec, embedding_source=embedding_source)
         if vec is None:
             continue
         filtered_records.append(rec)
@@ -1124,7 +838,7 @@ def write_visualizations(
         return _open_symbol(base_symbol, n_dim)
 
     def _marker_symbol_for_row(row, source: str, n_dim: int) -> str:
-        if source in {"delta", "delta_from_raw", "head", "head_delta", "head_delta_from_raw"}:
+        if source == "delta":
             return _delta_marker_symbol(row, n_dim)
         return _orig_marker_symbol(row, n_dim)
 
@@ -1190,7 +904,7 @@ def write_visualizations(
         )
 
     prefix = filename_prefix or slug
-    source_tag = _embedding_file_tag(embedding_source, head_indices)
+    source_tag = embedding_source
 
     color_column = color_by or "lexeme"
     if color_column == "meaning_index":
@@ -1212,7 +926,7 @@ def write_visualizations(
                 return None
             return f"{prefix}{form} ({lemma}){mps_suffix}"
 
-        if embedding_source in {"delta", "delta_from_raw", "head", "head_delta", "head_delta_from_raw"}:
+        if embedding_source == "delta":
             orig = row.get("original_form")
             art = row.get("partner_form")
             if not isinstance(orig, str) or not orig or not isinstance(art, str) or not art:
@@ -1314,11 +1028,7 @@ def write_visualizations(
 
             _rename_legend_traces(fig, symbol_column)
 
-            is_head_source = embedding_source in {"head", "head_delta", "head_delta_from_raw", "orig_head", "art_head"}
-            title_suffix = embedding_source
-            if is_head_source and head_indices:
-                title_suffix = f"{embedding_source}:{','.join(str(i) for i in head_indices)}"
-            fig.update_layout(title=f"Embeddings ({model_name}; {name}, {n_dim}D; {title_suffix})")
+            fig.update_layout(title=f"Embeddings ({model_name}; {name}, {n_dim}D; {embedding_source})")
             fig.update_layout(hoverlabel=dict(align="left"))
             fig.update_traces(hovertemplate=hovertemplate)
             html_path = os.path.join(docs_dir, f"{prefix}_{source_tag}_{name}_{n_dim}D.html")
@@ -1337,7 +1047,6 @@ def write_lexeme_visualizations(
     docs_dir: str = "docs",
     reducers_to_run: Optional[List[str]] = None,
     embedding_source: str = "delta",
-    head_indices: Optional[List[int]] = None,
 ) -> str:
     """Write per-lexeme visualizations under docs/<slug>_lexemes/.
 
@@ -1374,7 +1083,6 @@ def write_lexeme_visualizations(
             reducers_to_run=reducers_to_run,
             color_by="meaning_index",
             embedding_source=embedding_source,
-            head_indices=head_indices,
         )
         generate_index_html(lex_dir)
 
@@ -1390,12 +1098,11 @@ def write_visualization_sets(
     slug: str,
     docs_dir: str = "docs",
     requested_embedding_source: str = "delta",
-    head_indices: Optional[List[int]] = None,
 ) -> None:
     """Write the standard visualization sets for a run.
 
     Always writes both delta and orig visualizations. If the requested source is
-    different (for example head-based), it is also rendered.
+    different (art), it is also rendered.
     """
 
     sources = ["delta", "orig"]
@@ -1408,15 +1115,12 @@ def write_visualization_sets(
     os.makedirs(combined_dir, exist_ok=True)
 
     for source in sources:
-        use_heads = source in {"head", "head_delta", "head_delta_from_raw", "orig_head", "art_head"}
-        source_head_indices = head_indices if use_heads else None
         write_visualizations(
             embed_records,
             model_name=model_name,
             slug=slug,
             docs_dir=combined_dir,
             embedding_source=source,
-            head_indices=source_head_indices,
         )
         write_lexeme_visualizations(
             embed_records,
@@ -1424,7 +1128,6 @@ def write_visualization_sets(
             slug=slug,
             docs_dir=docs_dir,
             embedding_source=source,
-            head_indices=source_head_indices,
         )
 
     generate_index_html(combined_dir)

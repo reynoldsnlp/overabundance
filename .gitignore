@@ -209,3 +209,6 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# probe embeddings (large; regenerate with run_probes.py)
+probe_cache/
